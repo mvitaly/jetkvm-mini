@@ -2,6 +2,17 @@
 
 Status: **planning only, no code written.** Written against `jetkvm/mini` @ `8341fc9` (2026-12-18).
 
+## 0. Decisions (2026-12-19)
+
+| Question | Answer | Effect on the plan |
+|---|---|---|
+| Hardware | Both units are available. Development targets the **Mini W**. | Wi-Fi is the primary environment: limited airtime, a TX queue of 8 frames over SDIO, a 64 KiB TCP window. The wired Mini is a secondary check. |
+| Senders | **Probably Android.** | **Google Cast comes first.** Android has no Miracast-over-Infrastructure source. The Android OEMs that still send Miracast (e.g. Samsung Smart View) use classic **Wi-Fi Direct**, and the C5 under ESP-Hosted cannot act as a P2P group owner. Miracast drops to an optional Windows-only phase. |
+| Cast identity | Using a borrowed, user-supplied identity is **OK**. | Phase 4 goes ahead, with the identity loaded from the TF card and kept out of the source tree. |
+| Upstream | **PR to `jetkvm/mini` once it is proven to work.** | Development happens on a personal fork, with one branch per phase so each part can become a small upstream PR. Split the work so the parts JetKVM can accept stand without the Cast receiver (§9). |
+
+**Revised order:** phase 0 (Android-focused spikes) → 1 (platform) → 2 (mDNS) → **4 (Google Cast)** → 5 (UI) → 6 (hardening) → 3 (Miracast/MICE for Windows, optional, needs the C5 beacon spike 0b).
+
 ## 1. Goal
 
 Add a mode with no HDMI input. The browser shows a screen that the target device sends over the network:
@@ -160,8 +171,12 @@ Each phase is one or more small PRs, per the repo's `CLAUDE.md`.
 | 0c | Which codecs do *your* senders offer? | Point Chrome (Win/macOS/Linux/ChromeOS) and an Android phone at castaway or Shanocast on a Linux box and log the OFFER. If H.264 is always there, skip phase 4b. |
 | 0d | Will a real Miracast or Cast H.264 stream play through esp_peer in Chrome, Firefox and Safari? | Capture streams in 0a/0c and save them as Annex-B. Add a **debug-only ingest** (phase 1) that feeds the file through the guest API. Check multi-slice frames, High profile, and resolution changes. |
 | 0e | Will the firmware fit? | `idf.py size` on both variants. Record the free space in the app partition. |
+| 0f | **Mini W airtime:** can the C5 link carry the incoming cast stream *and* the outgoing WebRTC stream? Both cross the same radio. | Use iperf-style UDP in plus the existing WebRTC load (`tools/combined_load`, Wi-Fi bench). Find the highest cast bitrate (target 4-6 Mbit/s at 1080p30, or 720p) that keeps the WebRTC stream clean. Also try **hotspot mode**, where the phone joins the Mini W's own network. Cast discovery should work there, but the viewing browser must also join the hotspot (there is no uplink in that mode). |
+| 0g | **Android over USB OTG:** does the phone accept the Mini's HID keyboard and absolute mouse, and does the Mini run when powered from EXT while the phone is the USB host? | Plug a phone in through an OTG adapter, with the Mini on EXT power, and use the normal HDMI-less UI to type and click. Check which `jetkvm_hid_profiles` profile Android handles best. |
 
-**Exit:** a written go/no-go per receiver. Likely result: Cast is a go if you accept the borrowed identity, and Miracast is a go only where discovery works.
+**Exit:** a written go/no-go per receiver. Expected result: Cast is a go, and its codec plan depends on 0c. Miracast is deferred.
+
+**Android order of spikes:** 0c (Android's OFFER) → 0d (play a captured Android stream through esp_peer) → 0f → 0g → 0e. Leave 0a/0b until phase 3 is picked up.
 
 ### Phase 1: platform, the "external video owner" (no protocols yet)
 
@@ -180,7 +195,9 @@ Each phase is one or more small PRs, per the repo's `CLAUDE.md`.
 - Raise `CONFIG_MDNS_MAX_SERVICES` to 3.
 - Host tests in `components/jetkvm_mdns/tests`.
 
-### Phase 3: Miracast (MS-MICE) receiver (only if 0a/0b is a go)
+### Phase 3: Miracast (MS-MICE) receiver (deferred, Windows senders only; only if 0a/0b is a go)
+
+Android senders cannot use this; see §0. It goes after phase 6.
 
 1. `miracast/mice_core.c`: the 7250 TLV codec and state machine. Test it against the golden fixtures in [MS-MICE] §4 (castaway has them). The session-establishment timer is 30 s. Reject a second source.
 2. `miracast/wfd_core.c`: the RTSP client and the `wfd-kv` parameter language. Advertise:
@@ -243,12 +260,32 @@ Each phase is one or more small PRs, per the repo's `CLAUDE.md`.
 6. **Security.** New listening ports on the LAN. Mitigations: off by default, only one caster at a time, optional on-device confirmation, and the existing access control on the WebRTC side.
 7. **USB power.** Casting Android over OTG means the phone may have to power the Mini (5 V, 500 mA). Recommend powering it through the EXT port.
 
-## 8. Decisions needed from you
+## 8. Decisions
 
-1. Is your unit the **wired Mini or the Mini W**? This decides whether Miracast is in scope.
-2. Which **senders** matter most: Windows, Android, or Chrome/ChromeOS? This sets the order of phases 3 and 4.
-3. Are you OK with a **user-supplied, borrowed Cast identity**, kept outside the repo? Without it, Cast mirroring from stock senders can't work.
-4. A **private fork only**, or aim to **upstream** the platform parts (phases 1, 2 and 5)?
+Answered on 2026-12-19; see §0.
+
+Still open, to settle in phase 0:
+- Which Android versions and phones to test against: at least one Pixel (stock Play Services) and one Samsung.
+- Default cast resolution and bitrate on the Mini W (from 0f).
+- If Android's OFFER has no H.264 (0c): add VP8 (phase 4b), or require H.264 and decline the stream.
+
+Fallback if Cast fails for Android (identity revoked, or the codec doesn't fit): **scrcpy over wireless ADB**. It sends plain H.264 and needs no certificates. It would reuse phases 1, 2 and 5 unchanged and only add a different adapter in place of `gcast/`.
+
+## 9. Upstream PR strategy
+
+JetKVM is unlikely to merge code that only works with a borrowed Cast identity. Split the work so the platform parts are useful on their own:
+
+| PR | Content | Upstream? |
+|---|---|---|
+| 1 | esp_peer marker bit once per access unit, plus RTCP FIR parsing | Yes. A bug fix with a host test. |
+| 2 | `jetkvm_video` owner enum, plus "park capture without EDID/HPD" | Yes, refactors OS Services behaviour with no change to it. |
+| 3 | `jetkvm_mdns` multi-service support | Yes, with a host test. |
+| 4 | External video source core, plus the debug Annex-B ingest (dev builds) | Likely, framed as a test harness and a generic external source. |
+| 5 | Video-state `source:"cast"` plumbing, UI overlay, diagnosis skip, LCD label | Together with PR 6, or with PR 4 if it lands. |
+| 6 | Google Cast receiver (`gcast/`) with the identity-provider interface, and no identity in the tree | **Offer it, but expect it to stay in the fork.** It's a maintainer decision. |
+| 7 | Miracast/MICE receiver | Later. Open spec, so it is upstreamable if the discovery problem is solved. |
+
+**Before each upstream PR:** targeted `integration` and `e2e` runs. For PRs 2, 4 and 6, which touch memory and system resources, also `tools/combined_load/run.sh <bench>` (short), per `CLAUDE.md`. UI PRs need screenshots of every affected state.
 
 ## Appendix: reference code consulted
 
