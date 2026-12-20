@@ -1,0 +1,81 @@
+# Plan: Google Cast video source for the JetKVM Mini
+
+Step-by-step checklist. See [`design.md`](./design.md) for the why, the findings, and the requirements (R*/N*) referenced here.
+
+Status: **not started.** Check items off as they land. Each top-level phase is one or more small PRs per the repo `CLAUDE.md` (one change per PR, no drive-by refactors). Phases run in order; within a phase, sub-items are roughly ordered too.
+
+---
+
+## Phase 0 — go/no-go spikes (no firmware changes)
+
+Run on a Linux box plus the phones. Goal: prove the borrowed-identity Cast path works with *your* phones before writing firmware. If 0.a fails, switch to the scrcpy fallback (design §8) before going further.
+
+- [ ] **0.a. Prove the identity replay + capture the codec.** Run castaway (or Shanocast) on Linux with a borrowed identity. From the Redmi and the Samsung, open Google Home → "Cast my screen"; confirm the receiver lists and auth passes. Log the OFFER video codec (h264/vp8/vp9) and audio (Opus). → decides whether plan 3.g (VP8) is needed.
+- [ ] **0.b. Play a real captured stream through esp_peer.** Save a stream from 0.a as Annex-B; feed it through the debug ingest (1.c) once that exists. Check in Chrome, Firefox and Safari: multi-slice frames, profile acceptance, mid-stream resolution change.
+- [ ] **0.c. Mini W airtime.** iperf-style UDP in + the existing WebRTC load (`tools/combined_load`, Wi-Fi bench). Find the highest cast bitrate (target 4-6 Mbit/s @1080p30, else 720p) that keeps the outgoing WebRTC stream clean. Also try hotspot mode (phone and viewing browser both on the Mini W's own network). The wired Mini avoids this limit.
+- [ ] **0.d. Android over USB OTG.** Phone via OTG adapter, Mini on EXT power; use the normal HDMI-less UI to type and click. Note which `jetkvm_hid_profiles` profile Android handles best.
+- [ ] **0.e. Firmware fit.** `idf.py size` on both variants; record free space in the app partition (N5).
+- [ ] **0.f. Write the go/no-go.** One short note per spike; decide Cast vs scrcpy, and the default resolution/bitrate.
+
+## Phase 1 — platform: the external video owner (no protocols yet)
+
+Upstreamable without any Cast code (N6).
+
+- [ ] **1.a. `jetkvm_video` owner enum + park-without-EDID.** Add `jetkvm_video_present_external(owner)` and `jetkvm_video_restore_physical()`; park capture and lend buffers **without** EDID/HPD changes. Generalise `guest_owns_display` into `HDMI | OS_SERVICES | CAST`.
+  - [ ] 1.a.i. Branch `guest_display_service` (`jetkvm_video.c:3475`).
+  - [ ] 1.a.ii. Branch the skip check in `h264_pipeline_encode_one` (:2324).
+  - [ ] 1.a.iii. Relax the `lend_guest_buffers` precondition (:5839).
+  - [ ] 1.a.iv. Don't call `set_refused_mode` in the no-signal path (`hdmi_capture_task` :5588-5643) while an external owner is active.
+- [ ] **1.b. `jetkvm_cast_source` skeleton.** `cast_source_core.c`: AU assembly, SPS/PPS cache, IDR tagging with `sync_idr_generation`, local 90 kHz clock, gap reporting. Host tests included.
+- [ ] **1.c. Debug ingest** (Kconfig, off in release): raw Annex-B over TCP on a dev port. This is the test harness for 0.b and every later phase.
+- [ ] **1.d. esp_peer fixes.** Set the RTP marker only on the AU's last NAL (`rtp.c:110,131`); pass an AU-boundary flag from the transport. Parse FIR (FMT=4) in `rtcp_feedback.c:70`.
+- [ ] **1.e. Video-state plumbing.**
+  - [ ] 1.e.i. Add `source:"cast"` + sender name to `rpc_get_video_state` and the `videoInputState` event (`webrtc_data_channels.c:700, 835-851`).
+  - [ ] 1.e.ii. Add an "active source" query next to `jetkvm_video_is_hdmi_connected` for LCD, MQTT and OS Services readers.
+- [ ] **1.f. Combined load.** Add `cast_source` to `tools/combined_load/lists.jsonc` and `MEMORY_FEATURES`; confirm no leak when disabled (≤1023 bytes, N4).
+
+## Phase 2 — mDNS multi-service
+
+- [ ] **2.a.** Extend `jetkvm_mdns_plan_t` (`jetkvm_mdns.h:48-56`) and the changes model (`jetkvm_mdns_core.c:26-39`) with a services array: type, port, TXT entries with 64+ byte values.
+- [ ] **2.b.** Raise `CONFIG_MDNS_MAX_SERVICES` to 3.
+- [ ] **2.c.** Host tests in `components/jetkvm_mdns/tests`.
+
+## Phase 3 — Google Cast receiver
+
+Requires the identity bundle on the TF card (N3); the default build advertises Cast but fails auth honestly.
+
+- [ ] **3.a. `gcast/castv2_core.c`.** Length-prefixed framing; `CastMessage`/`DeviceAuthMessage` codecs (hand-rolled minimal protobuf, or protobuf-c); JSON via the existing cJSON; namespace dispatch for connection, heartbeat, receiver (`GET_STATUS`, `LAUNCH` of the mirroring app id, `GET_APP_AVAILABILITY`) and webrtc OFFER/ANSWER. Host-tested.
+- [ ] **3.b. TLS server on 8009** with mbedTLS directly (not httpd), under a `reserve_tls` owner. Cert `notAfter` ≤ 4 days, rotated, clock must be set. (May need to be the identity's own cert — see 3.c.)
+- [ ] **3.c. Device-auth provider interface** (`gcast/identity.h`): `get_tls_identity(window)` + `sign_or_lookup(window)`.
+  - [ ] 3.c.i. Default provider = *none* (Cast advertised, auth fails).
+  - [ ] 3.c.ii. TF-card provider: precomputed per-window signatures (Shanocast/castaway style).
+  - [ ] 3.c.iii. `.gitignore` the bundle + a build check that fails if identity material is present in the tree (N3).
+- [ ] **3.d. `gcast/offer_core.c`.** Pick h264 (Constrained Baseline, or Main/High without B-frames); else VP8 if 3.g exists; else decline politely. Pick Opus audio. Set `maxBitRate` from `webrtc_transport_guest_bitrate` and the 0.c ceiling. Resolution/fps caps (1080p30, or 720p on Wi-Fi per 0.c).
+- [ ] **3.e. `gcast/rtp_core.c`.** Frame reassembly by frame ID; AES-128-CTR decrypt using the P4 no-alloc hardware AES CTR pattern (copy `patches/esp_libsrtp-1.0.0-mbedtls-aes-icm.patch`); RTCP receiver reports; PLI on gaps or on a browser PLI forwarded from `webrtc_transport`.
+- [ ] **3.f. Audio.** Opus straight into the audio queue; watch frame duration/channels vs `opus/48000/2`; add the source branch at `webrtc_transport.c:2613`.
+- [ ] **3.g. VP8 in esp_peer** — *only if 0.a shows no H.264*. RFC 7741 packetization, SDP, keyframe detection; per-codec path for `starts_with_annexb`/`inspect_annexb` (`webrtc_transport.c:491-540`). Medium-sized; touches upstream esp_peer.
+
+## Phase 4 — UI and LCD
+
+- [ ] **4.a. Capability flags** `cast_source` and `google_cast`: one line in `rpc_video.c:65-110`, the `Capability` union in `stores.ts:785-810`, a row in `frontend/UPSTREAM.md`.
+- [ ] **4.b. Settings section** in `devices.$id.settings.video.tsx`, modelled on the OS Services video-source control (`devices.$id.settings.os-services.tsx:103-133, 320-337`). Strings in `localization/messages`.
+- [ ] **4.c.** Waiting overlay, diagnosis skip, LCD label + state hash (`jetkvm_screen.c:770-778, 1737`).
+- [ ] **4.d.** e2e specs under `frontend/jetkvm-ui/e2e/mini/`; screenshots for the PR (repo rule).
+
+## Phase 5 — hardening
+
+- [ ] **5.a.** Integration tests in `tools/integration/tests/cast_source.test.mjs`, driving the debug ingest and a scripted Cast sender.
+- [ ] **5.b.** Full `tools/combined_load` run with the Cast receiver on.
+- [ ] **5.c.** Interop matrix: Redmi and Samsung Galaxy A/C, each over Wi-Fi to the wired Mini and the Mini W, plus Chrome desktop mirroring.
+- [ ] **5.d.** Watchdog-safe teardown; recovery on network change / DHCP renew.
+
+## Upstream PR mapping (N6)
+
+Open a design issue per feature first (lesson from `kvm#1329`). Before each PR: targeted `integration` + `e2e`; for PRs touching memory/resources (2, 4, 6), also `tools/combined_load/run.sh <bench>` (short); UI PRs need screenshots.
+
+- [ ] **PR1** — esp_peer marker-per-AU + RTCP FIR parsing (plan 1.d). *Upstream: yes (bug fix + host test).*
+- [ ] **PR2** — `jetkvm_video` owner enum + park-without-EDID (plan 1.a). *Upstream: yes.*
+- [ ] **PR3** — `jetkvm_mdns` multi-service (phase 2). *Upstream: yes (+ host test).*
+- [ ] **PR4** — external video source core + debug ingest (plan 1.b, 1.c, 1.e, 1.f). *Upstream: likely (test harness + generic source).*
+- [ ] **PR5** — video-state `cast` plumbing, UI overlay, diagnosis skip, LCD label (phase 4). *With PR6, or PR4 if it lands.*
+- [ ] **PR6** — Google Cast receiver `gcast/` + identity-provider interface, no identity in tree (phase 3). *Offer it, but expect it to stay in the fork.*
