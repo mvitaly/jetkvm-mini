@@ -131,6 +131,9 @@ This is the closest thing to our Cast mode without writing any code: the only re
 ```
 
 **Design rules**
+- **Cast is added alongside the existing sources, not in place of any.** HDMI stays the default; OS Services stays for desktop targets. Cast is a third video source for the cases the others cannot cover.
+  - OS Services recognises only Windows, macOS and Linux (`os_services_wire.h:213-216`) and relies on a desktop model (shell, clipboard, Downloads folder). **It cannot run on Android.** For a phone with no HDMI and no USB DisplayPort Alt mode, Cast is the non-HDMI source that plays the role OS Services plays for a desktop. scrcpy (§8) is the other Android option.
+  - All three are compiled in and are mutually exclusive *at runtime*: whichever is active owns the single video slot, so keeping OS Services costs nothing while casting.
 - **One component and one owner.** HDMI, OS Services guest and cast are mutually exclusive owners of the video slot.
   - Generalise today's "guest owns display" boolean into an owner enum: `HDMI | OS_SERVICES | CAST`.
   - Keep the change in `jetkvm_video.c` small and on its own.
