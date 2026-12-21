@@ -6,6 +6,18 @@ Status: **not started.** Check items off as they land. Each top-level phase is o
 
 ---
 
+## Phase S — toolchain bring-up (do this first, before anything else)
+
+Prove the full edit → build → test → flash loop works on a stock checkout, so that later failures are about *our* code, not the setup. No design decisions here. The host-test parts (S.a, S.c, S.e) run anywhere, including a cloud session or CI, with no hardware; the flash parts (S.d, S.f) need a physical Mini on USB.
+
+- [ ] **S.a. Host build sanity (no hardware).** Clone the fork, install **ESP-IDF 6.0.2** and Node 22. Run `tools/run_all_tests.sh` and confirm the existing host suites pass on a clean tree. This alone validates most of the toolchain.
+- [ ] **S.b. Build the web UI.** `cd frontend/jetkvm-ui && HUSKY=0 npm ci && npm run build:device -- --outDir dist-p4`. Confirm `dist-p4` is produced.
+- [ ] **S.c. Build the firmware, both variants.** `idf.py -B build-ethernet -DJETKVM_BOARD_VARIANT=ethernet build` and `idf.py -B build-wifi -DJETKVM_BOARD_VARIANT=wifi build`. Then `idf.py -B build-wifi size` and record the free app-partition space (this is also spike 0.e's baseline, N5).
+- [ ] **S.d. Flash a stock build to the Mini W** (hardware): `idf.py -B build-wifi -p <port> flash monitor`. Confirm it boots, the LCD shows an address, and the web UI loads in a browser.
+- [ ] **S.e. Prove the host edit→test loop.** Make a trivial change to one component's host test (e.g. in `components/jetkvm_mdns/tests`), run `tools/run_all_tests.sh`, see it pick up the change, then revert. This is the loop every later `*_core.c` gets tested through.
+- [ ] **S.f. Prove the device edit→flash loop** (hardware): add one `ESP_LOGI` line near the top of `app_main` (`main/main.c:1142`) — or a temporary LCD string — reflash, confirm it appears in `idf.py monitor` (or on the screen), then revert. Confirms a visible change reaches the device end to end.
+- [ ] **S.g. Note the environment.** Record IDF version, host OS, Node version, and the serial port/flash procedure in a scratch note, so phase 0 and later work start from a known-good setup.
+
 ## Phase 0 — go/no-go spikes (no firmware changes)
 
 Run on a Linux box plus the phones. Goal: prove the borrowed-identity Cast path works with *your* phones before writing firmware. If 0.a fails, switch to the scrcpy fallback (design §8) before going further.

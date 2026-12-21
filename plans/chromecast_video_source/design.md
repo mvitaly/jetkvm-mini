@@ -27,6 +27,9 @@ Cast is added **alongside** the existing HDMI and OS Services sources, not in pl
 - R5. The browser and LCD show cast state (waiting / casting / sender name) instead of a false "no signal".
 - R6. Only one cast session at a time; the existing single-session video model is unchanged.
 
+**Prerequisite**
+- R0. The dev toolchain is proven end to end (build, host tests, flash, a visible change on the device) on a stock checkout before any feature work. See `plan.md` Phase S.
+
 **Non-functional**
 - N1. Off by default: disabled means no open sockets and no mDNS advertisement.
 - N2. No unauthenticated control surface: the Cast listener sits behind the same access control as the rest of the device (lesson from `kvm#1329`, §6.2).
