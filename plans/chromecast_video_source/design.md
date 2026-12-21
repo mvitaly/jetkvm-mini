@@ -21,9 +21,9 @@ Cast is added **alongside** the existing HDMI and OS Services sources, not in pl
 
 **Functional**
 - R1. Discover and receive a Google Cast *mirroring* session, acting as the Cast **receiver**.
-- R2. Pass the sender's encoded H.264 straight into the existing WebRTC guest-video path; the browser decodes it. No on-device decode or re-encode.
+- R2. Relay the sender's encoded video straight into the existing WebRTC guest-video path; the browser decodes it. **The device decodes nothing and re-encodes nothing, for any codec** — it is a codec broker between two transports (§4). Its only codec job is to agree on one codec that both the Cast sender will send and the viewing browser will decode.
 - R3. USB HID keyboard/mouse keep working while casting.
-- R4. A settings control chooses the video source (HDMI / HDMI-with-cast-fallback / Cast only) and toggles the Cast receiver, with a receiver name.
+- R4. A settings control chooses the video source (HDMI / HDMI-with-cast-fallback / Cast only), toggles the Cast receiver with a receiver name, and selects the **relay codec** (default H.264), which the receiver pins for both legs.
 - R5. The browser and LCD show cast state (waiting / casting / sender name) instead of a false "no signal".
 - R6. Only one cast session at a time; the existing single-session video model is unchanged.
 
@@ -35,7 +35,7 @@ Cast is added **alongside** the existing HDMI and OS Services sources, not in pl
 - N2. No unauthenticated control surface: the Cast listener sits behind the same access control as the rest of the device (lesson from `kvm#1329`, §6.2).
 - N3. The borrowed Cast identity never enters the source tree; it is loaded from the TF card behind a provider interface.
 - N4. Stay within the memory and socket budgets (§5); give memory back when disabled (combined-load leak limit ≤1023 bytes).
-- N5. Fit the 6 MiB app partition shared with the 2.5 MiB web UI. **Measured baseline (2026-12-21, stock ESP-IDF 6.0.2): the ethernet image leaves 1.64 MiB (26 %) free, but the Mini W (wifi) image leaves only ~483 KiB (8 %).** Since the Mini W is the dev target, the whole feature must fit in ~483 KiB of flash — so H.264-only is a hard requirement and VP8 (plan 3.g) is effectively out of budget without repartitioning first.
+- N5. Fit the 6 MiB app partition shared with the 2.5 MiB web UI. **Measured baseline (2026-12-21, stock ESP-IDF 6.0.2): ethernet leaves 1.64 MiB (26 %) free; the Mini W (wifi) image leaves ~483 KiB (8 %).** The Cast receiver is cheap in flash: the TLS/crypto (mbedTLS ~113 KB), AES-CTR (esp_libsrtp ~18 KB), JSON (cJSON ~9 KB), WebRTC (esp_peer ~94 KB) and mDNS (~39 KB) it needs are **already linked**, so the only new third-party code is a protobuf runtime for CastV2 framing — **measured ~10 KB** (nanopb at the firmware's `-O2`; hand-rolling the handful of messages is ~2-3 KB). With our own receiver C (~20-50 KB) that is ~30-60 KB all-in, well inside 483 KiB. **Flash is not what constrains codec choice:** because the device only relays encoded frames (R2, §4), relaying VP8 adds a small RTP packetizer in esp_peer (plan 3.g), not a decoder — a few KB, not a partition problem. H.264-only is a *simplification* (it needs no esp_peer change), not a flash requirement. The real limits are RAM/PSRAM (§5) and Wi-Fi airtime (0.c).
 - N6. The platform parts (not the identity) should be shaped so they can be offered upstream as small, independent PRs.
 
 ## 3. Key findings
@@ -57,8 +57,8 @@ OS Services "guest video" already sends non-HDMI H.264 to the browser: a compani
 
 | Constraint | Where | Consequence |
 |---|---|---|
-| No H.264 *decoder* on the device. esp_h264 only encodes. | `rpc_video.c:336` | Video must be **passed through**, not transcoded. The LCD cannot preview a cast stream. |
-| WebRTC sends **H.264 only** (plus MJPEG); no VP8/VP9/AV1. | `webrtc_transport.c:1770`, `third_party/esp_peer` | The Cast ANSWER must select H.264. If the sender offers no H.264 (see spike 0.a), VP8 must be added (plan 3.g). |
+| No H.264 *decoder* on the device. esp_h264 only encodes. | `rpc_video.c:336` | The device **never decodes** a cast stream — it relays encoded frames. True for *any* codec, so codec choice is a packetization question, not a decoding one. The LCD cannot preview a cast stream. |
+| esp_peer's **outbound** RTP packetizer implements **H.264 only** today (plus MJPEG). | `webrtc_transport.c:1770`, `third_party/esp_peer` | A packetization limit, **not** a decode limit. Relaying a codec end to end needs only RTP (de)packetization on each leg — never a decoder, since browsers decode H.264/VP8/VP9 natively. H.264 is the zero-effort path (esp_peer already packetizes it); relaying VP8 just adds a VP8 packetizer (plan 3.g, small). The ANSWER pins the chosen relay codec; if the sender doesn't offer it (spike 0.a), decline or switch codec per the R4 setting. |
 | Default SDP profile is Main 3.1 (`4d001f`); the firmware echoes the browser's profile. | `sdp.c:80`, `h264_profile.c:133-155` | High-profile *probably* decodes in Chrome/Firefox (`level-asymmetry-allowed=1`). Safari is the risk. Test in spike 0.b. |
 | The RTP packetizer sets the marker on **every slice**, not once per AU. | `third_party/esp_peer/src/core/rtp.c:110,131` | Multi-slice frames can make the browser end frames early. Small esp_peer fix needed. |
 | B-frames break RTP timestamps (taken from PTS in send order). | `rtp.c:192-198` | Request a stream with no B-frames in the ANSWER, or drop it. |
@@ -82,7 +82,7 @@ Sources: castaway's `DECISION-LOG.md` D31/D41 and `crates/proto-cast`. microsoft
   - Shanocast, AirReceiver, AirServer and castaway all **replay a borrowed vendor identity**: a fixed key, peer certs on a 2-day schedule, one precomputed signature per window. Works because the sender does not enforce the nonce by default.
   - castaway's table runs to 2027-12-06; revocable via the Cast CRL at any time.
   - The receiver's TLS cert must have `notAfter` within 4 days, or senders reject it before auth.
-- **Media:** the OFFER lists streams (observed: h264/vp8/vp9/hevc video, Opus audio). The ANSWER picks one video + one audio stream and a UDP port. RTP is per-frame with frame IDs, AES-128-CTR encrypted (key/IV from the OFFER). RTCP carries feedback and PLI. **Some offers contain no H.264** (castaway fixtures show vp9+vp8), so VP8 may be needed.
+- **Media:** the OFFER lists streams (observed: h264/vp8/vp9/hevc video, Opus audio), each with an `index` and `codecName`. The **sender decides what to offer; the receiver decides what to receive** by echoing the chosen stream `index` in the ANSWER's `sendIndexes` (confirmed in castaway `proto-cast/src/mirror.rs:negotiate`). So the receiver *can* force one codec — it selects only that index — but only among what the sender offered; it cannot make a sender add a codec. RTP is per-frame with frame IDs, AES-128-CTR encrypted (key/IV from the OFFER). RTCP carries feedback and PLI. **Some offers contain no H.264** (castaway fixtures show opus+vp9+vp8), which is the only case needing the VP8 relay path.
 - **Senders known to work with software receivers:** Chrome tab/desktop mirroring, Android Play Services screen cast.
 
 ### 3.4 Prior art upstream (checked 2026-12-20)
@@ -129,6 +129,7 @@ Watch: source shows `guest`; a "switching" overlay replaces "no signal"; resolut
 ```
 
 **Design rules**
+- **JetKVM decodes nothing; it is a codec broker.** It terminates two transports — Cast RTP (in) and WebRTC RTP (out) — and relays the *encoded* frames between them. Its only codec responsibility is to settle on one codec in the intersection of {what the Cast sender offers} ∩ {what esp_peer can packetize and the browser decodes}, and to (de)packetize that codec on each leg. Because the Cast session is established **before** a browser viewer connects, the relay codec is chosen up front — pinned by the R4 setting (default H.264) — and both legs are shaped to it: the firmware selects that codec in the Cast ANSWER and advertises the same one in the browser's WebRTC SDP. No live cross-negotiation, no decode, no re-encode.
 - Cast is a third source alongside HDMI and OS Services. All three compiled in, mutually exclusive at runtime: whichever is active owns the single video slot, so keeping OS Services costs nothing while casting.
 - One owner of the video slot: generalise today's "guest owns display" boolean into an owner enum `HDMI | OS_SERVICES | CAST`. Keep the `jetkvm_video.c` change small and on its own.
 - Keep protocol parsing in `*_core.c` files that build on the host (`tests/run_host_test.sh`): CastV2 framing, OFFER/ANSWER, RTP frame reassembly.
@@ -141,6 +142,7 @@ Watch: source shows `guest`; a "switching" overlay replaces "no signal"; resolut
 **Settings** (Settings → Video, shown only with the new capability flags):
 - *Video source*: **HDMI** (default) · **HDMI, switch to cast when a cast starts** (falls back to HDMI when the cast ends) · **Cast only** (HDMI capture parked, "no signal" diagnosis suppressed).
 - *Google Cast*: on/off, and a receiver name (default `JetKVM-XXXXXX`).
+- *Relay codec*: default **H.264** (the one codec needing no esp_peer change); VP8 selectable only once the VP8 relay (plan 3.g) is built. The device relays, never decodes, so this just picks which codec it packetizes on both legs. Because Cast connects before the browser, the codec is pinned up front rather than negotiated live.
 - *Require confirmation on device*: optional. A new cast request shows on the LCD and needs an SW2 press to accept — cheap protection against LAN hijack.
 
 **Storage:** the component's own NVS namespace, following the OS Services pattern (`rpc_os_services.c:84-131`). Avoids bumping the shared settings schema.
@@ -161,12 +163,12 @@ Watch: source shows `guest`; a "switching" overlay replaces "no signal"; resolut
 | Tasks | 1 control (core 0, pri 3-4) + 1 RTP reader (pri 5, PSRAM stack) | Keep core 1 for `direct_h264` and `webrtc_peer` |
 | TLS owners | 1 (the last free slot) | The 8009 listener |
 | PSRAM | AU reassembly ≈ 1-2 MB via parked capture buffers; + identity table (few hundred KB, from TF card) | 4 MiB admission floor |
-| Flash | est. 80-150 KB (protobuf, TLS server path) | Measure; 6 MiB partition shared with 2.5 MiB UI |
+| Flash | ~30-60 KB total: protobuf **measured ~10 KB** (nanopb @ `-O2`) + our receiver C. TLS/AES/JSON/WebRTC/mDNS already linked → 0 marginal | Well inside the Mini W's ~483 KiB free (N5) |
 
 ## 7. Risks and open questions
 
 1. **Cast identity** is borrowed, shared, revocable; the known table expires 2027-12-06. Keep it pluggable and out of the tree; don't expect it upstream.
-2. **The codec offer may contain no H.264** — spike 0.a decides whether VP8 (plan 3.g) is needed. Main unknown for the Redmi/Samsung phones.
+2. **The codec offer may contain no H.264** — spike 0.a decides whether the VP8 relay path (plan 3.g) is needed. This is a dev-effort question (add a VP8 packetizer to esp_peer — no decoder, few KB of flash), not a fit question. Likely moot for the Redmi/Samsung phones, which mirror with the hardware H.264 encoder; Chrome desktop is the sender more apt to prefer VP8/VP9.
 3. **Safari/strict decoders with High profile** — pick the h264 stream's constrained profile in the ANSWER; test viewing browsers in spike 0.b.
 4. **Latency** — Cast over a LAN is ~100-200 ms plus WebRTC; never buffer more than ~one frame.
 5. **Security** — a new TLS listener on the LAN; off by default, one caster at a time, optional on-device confirm, behind existing access control.
@@ -185,7 +187,7 @@ Settled (2026-12-19/20):
 Open, to settle in phase 0:
 - Which Android versions/phones to test (at least the Redmi and one Samsung).
 - Default cast resolution/bitrate on the Mini W (from spike 0.c).
-- If the OFFER has no H.264: given the ~483 KiB Mini W flash budget (N5), prefer requiring H.264 and declining; adding VP8 (plan 3.g) likely needs a partition-table change first.
+- If the OFFER has no H.264: either decline, or enable the VP8 relay (plan 3.g — a VP8 packetizer in esp_peer, no decoder, fits flash fine). Decide by effort and by how often your senders omit H.264 (0.a), not by flash.
 
 Fallback if Cast fails for Android (identity revoked, or codec doesn't fit): **scrcpy over wireless ADB** — plain H.264, no certificates; reuses phases 1-2 and 4-5 and only swaps the `gcast/` adapter.
 
