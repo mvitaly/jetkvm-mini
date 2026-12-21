@@ -35,7 +35,7 @@ Cast is added **alongside** the existing HDMI and OS Services sources, not in pl
 - N2. No unauthenticated control surface: the Cast listener sits behind the same access control as the rest of the device (lesson from `kvm#1329`, §6.2).
 - N3. The borrowed Cast identity never enters the source tree; it is loaded from the TF card behind a provider interface.
 - N4. Stay within the memory and socket budgets (§5); give memory back when disabled (combined-load leak limit ≤1023 bytes).
-- N5. Fit the 6 MiB app partition shared with the 2.5 MiB web UI.
+- N5. Fit the 6 MiB app partition shared with the 2.5 MiB web UI. **Measured baseline (2026-12-21, stock ESP-IDF 6.0.2): the ethernet image leaves 1.64 MiB (26 %) free, but the Mini W (wifi) image leaves only ~483 KiB (8 %).** Since the Mini W is the dev target, the whole feature must fit in ~483 KiB of flash — so H.264-only is a hard requirement and VP8 (plan 3.g) is effectively out of budget without repartitioning first.
 - N6. The platform parts (not the identity) should be shaped so they can be offered upstream as small, independent PRs.
 
 ## 3. Key findings
@@ -185,7 +185,7 @@ Settled (2026-12-19/20):
 Open, to settle in phase 0:
 - Which Android versions/phones to test (at least the Redmi and one Samsung).
 - Default cast resolution/bitrate on the Mini W (from spike 0.c).
-- If the OFFER has no H.264: add VP8 (plan 3.g) or require H.264 and decline.
+- If the OFFER has no H.264: given the ~483 KiB Mini W flash budget (N5), prefer requiring H.264 and declining; adding VP8 (plan 3.g) likely needs a partition-table change first.
 
 Fallback if Cast fails for Android (identity revoked, or codec doesn't fit): **scrcpy over wireless ADB** — plain H.264, no certificates; reuses phases 1-2 and 4-5 and only swaps the `gcast/` adapter.
 
