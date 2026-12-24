@@ -80,7 +80,7 @@ Sources: castaway's `DECISION-LOG.md` D31/D41 and `crates/proto-cast`. microsoft
 - **Device auth is the blocker.**
   - The sender checks the peer certificate chains to Google's Cast roots; a self-signed chain fails with `kCastV2CertNotSignedByTrustedCa`.
   - Shanocast, AirReceiver, AirServer and castaway all **replay a borrowed vendor identity**: a fixed key, peer certs on a 2-day schedule, one precomputed signature per window. Works because the sender does not enforce the nonce by default.
-  - castaway's table runs to 2027-12-06; revocable via the Cast CRL at any time.
+  - castaway's table (at `4fd6ad1`) runs to 2030-12-06; revocable via the Cast CRL at any time.
   - The receiver's TLS cert must have `notAfter` within 4 days, or senders reject it before auth.
 - **Media:** the OFFER lists streams (observed: h264/vp8/vp9/hevc video, Opus audio), each with an `index` and `codecName`. The **sender decides what to offer; the receiver decides what to receive** by echoing the chosen stream `index` in the ANSWER's `sendIndexes` (confirmed in castaway `proto-cast/src/mirror.rs:negotiate`). So the receiver *can* force one codec — it selects only that index — but only among what the sender offered; it cannot make a sender add a codec. RTP is per-frame with frame IDs, AES-128-CTR encrypted (key/IV from the OFFER). RTCP carries feedback and PLI. **Some offers contain no H.264** (castaway fixtures show opus+vp9+vp8), which is the only case needing the VP8 relay path.
 - **Senders known to work with software receivers:** Chrome tab/desktop mirroring, Android Play Services screen cast.
@@ -167,7 +167,7 @@ Watch: source shows `guest`; a "switching" overlay replaces "no signal"; resolut
 
 ## 7. Risks and open questions
 
-1. **Cast identity** is borrowed, shared, revocable; the known table expires 2027-12-06. Keep it pluggable and out of the tree; don't expect it upstream.
+1. **Cast identity** is borrowed, shared, revocable; the known table expires 2030-12-06. Keep it pluggable and out of the tree; don't expect it upstream.
 2. **The codec offer may contain no H.264** — spike 0.a decides whether the VP8 relay path (plan 3.g) is needed. This is a dev-effort question (add a VP8 packetizer to esp_peer — no decoder, few KB of flash), not a fit question. Likely moot for the Redmi/Samsung phones, which mirror with the hardware H.264 encoder; Chrome desktop is the sender more apt to prefer VP8/VP9.
 3. **Safari/strict decoders with High profile** — pick the h264 stream's constrained profile in the ANSWER; test viewing browsers in spike 0.b.
 4. **Latency** — Cast over a LAN is ~100-200 ms plus WebRTC; never buffer more than ~one frame.
