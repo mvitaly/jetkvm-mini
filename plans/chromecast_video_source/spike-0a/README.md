@@ -53,27 +53,43 @@ problem feels like a dead end, do the scrcpy spike instead of 0.a.
 
 ## Option C — actually capture the OFFER (needs a borrowed identity, your call)
 
-If you want the real measurement, run **castaway** (or shanocast) via its **own
-Nix build**, on a machine on the phones' Wi-Fi. That build runs the carve as its
-authors intend; this repo neither ships nor automates it.
+Run **castaway** via its **own Nix build**, on a machine on the phones' Wi-Fi.
+That build runs the carve as its authors intend; this repo neither ships nor
+automates it. The carve env is in castaway's `commonArgs`, so the lightweight
+`castaway-portable` target (protocol stack only, no renderer/browser) gets the
+identity too.
 
-1. Install Nix with flakes. On the Intel Mac this is a heavy one-time install;
-   a Linux box is smoother. (The carve fetches a pinned AirReceiver build and
-   needs network.)
-2. Build and run the protocol stack (no renderer/browser):
-   `nix run github:schlarpc/castaway#castaway-portable`
-   — or clone and `nix run .#castaway-portable`. First build is slow.
-3. Raise Cast logging so the OFFER is printed. castaway logs it at the actor;
-   its config file (`castaway.toml`) sets `[log] level`. You want the
-   `proto_cast::actor` target at `trace`, which prints:
+**Platform: `x86_64-linux` only.** castaway's flake targets `x86_64-linux`
+exclusively (its own comments call Darwin and aarch64-linux "aspirational"), so
+it will **not** build on an Intel Mac (`x86_64-darwin`) directly. Two ways to get
+an `x86_64-linux` host on the phones' network:
+
+- **A spare x86_64 Linux box** (or a Linux live-USB on any PC on the LAN) —
+  simplest, and the platform castaway actually tests on.
+- **An x86_64 Linux VM on the Mac with *bridged* networking** (UTM, VirtualBox,
+  VMware Fusion). Bridged — not NAT — is essential: the VM needs its own LAN IP so
+  Cast's mDNS multicast reaches the phone and back. NAT (the default) hides the VM
+  and discovery fails. Docker Desktop on the Mac has the same NAT problem; use a
+  bridged VM, not a container.
+
+Steps on that Linux host:
+
+1. Install Nix with flakes enabled (the Determinate Systems installer does both).
+   The host needs internet: the carve fetches a pinned AirReceiver build.
+2. `nix run github:schlarpc/castaway#castaway-portable` (or clone and
+   `nix run .#castaway-portable`). The first build is slow; it compiles castaway
+   and runs the carve.
+3. Watch the log. Default level is already `info`, which prints:
    - `mirroring OFFER offered=[...]` — **the answer**, e.g. `0:h264 2:vp8`.
    - `Cast mirroring negotiated video=H264 audio=Opus` — what it selected.
+   - `CASTv2 sender connected` / startup line naming the identity and its expiry.
+   (If a distro's defaults hide it, `RUST_LOG=info`. No `trace` needed.)
 4. On the phone: same Wi-Fi (no guest network, no VPN), Google Home →
-   *Cast my screen* → pick the receiver's name. Repeat for each phone.
+   *Cast my screen* → pick castaway's name. Repeat for each phone.
 
 shanocast is an alternative (its `shanocast.patch` embeds the AirReceiver
-signatures, so its Nix build is self-contained), but it is Linux-first and builds
-Google's Openscreen; castaway-portable is the lighter path on a Mac.
+signatures, so its Nix build is self-contained), but it also builds Google's
+Openscreen and is heavier; castaway-portable is the lighter path.
 
 ### Recording the result
 
